@@ -1,84 +1,86 @@
 #!/usr/bin/env python3
-"""Publish the bundled news poster as the entry image for make.fun.
+"""Hand over the finished news poster for the make.fun bounty.
 
-This runner does one job: it takes the poster file that ships with this
-repository and places a copy at the output location the bounty expects.
-It uses nothing beyond the Python standard library and never touches the
-network, so running it twice always produces the same bytes.
+The poster is already drawn and bundled as ``entry.png`` beside this
+script (or wherever ``MAKEFUN_BOT_DIR`` points).  This small launcher
+only copies that file into the bounty output folder, then checks that
+the copy still fits the entry rules.  It needs no third-party
+packages, makes no network requests, and writes identical bytes on
+every run.
 """
 
 import os
 import shutil
+import struct
 import sys
+from pathlib import Path
 
-# Where the poster lives by default, and where the copy should land.
-DEFAULT_SOURCE_DIR = os.environ.get("MAKEFUN_BOT_DIR", "/bot")
-DEFAULT_DEST_DIR = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-
-# The file name the bounty expects, on both sides of the copy.
-POSTER_NAME = "entry.png"
-
-# Bounty limits: no more than one mebibyte, and neither side over 1024 px.
-MAX_FILE_BYTES = 1_048_576
-MAX_SIDE_PIXELS = 1024
-
-# Magic bytes that identify the two formats the bounty accepts.
-PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-JPEG_SIGNATURE = b"\xff\xd8"
+ENTRY_FILENAME = "entry.png"
+BYTE_CEILING = 1_048_576
+EDGE_CEILING = 1024
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+JPEG_MAGIC = b"\xff\xd8"
 
 
-def _png_dimensions(header: bytes) -> tuple[int, int]:
-    """Read an image's width and height out of a PNG header (bytes 16-23)."""
-    width = int.from_bytes(header[16:20], byteorder="big")
-    height = int.from_bytes(header[20:24], byteorder="big")
+def _directory_from_env(variable: str, fallback: str) -> Path:
+    """Resolve one of the two configurable directories from the env."""
+    return Path(os.environ.get(variable, fallback))
+
+
+def _png_size(prefix: bytes) -> tuple[int, int]:
+    """Pull width and height from bytes 16-23 of a PNG header."""
+    width, height = struct.unpack(">II", prefix[16:24])
     return width, height
 
 
-def _image_dimensions(header: bytes) -> tuple[int, int]:
-    """Work out an image's dimensions from its leading bytes.
+def _measure(prefix: bytes) -> tuple[int, int]:
+    """Return (width, height) for a PNG, or a neutral pair for a JPEG.
 
-    PNG headers carry the size directly. For JPEG there is no cheap
-    equivalent here, so (0, 0) is returned and the file-size limit above
-    does the constraining instead.
+    A JPEG carries its size deeper in the file, in a segment this
+    launcher does not parse, so a JPEG reports (0, 0) here and is
+    constrained by the byte ceiling alone.  Anything else is rejected.
     """
-    if header[:8] == PNG_SIGNATURE:
-        return _png_dimensions(header)
-    if header[:2] == JPEG_SIGNATURE:
+    if prefix[:8] == PNG_MAGIC:
+        return _png_size(prefix)
+    if prefix[:2] == JPEG_MAGIC:
         return 0, 0
-    raise SystemExit("entry.png is neither PNG nor JPEG")
+    raise ValueError("entry.png is neither PNG nor JPEG")
 
 
-def _check_limits(path: str) -> None:
-    """Abort if the finished file would break any bounty constraint."""
-    byte_count = os.path.getsize(path)
-    if byte_count > MAX_FILE_BYTES:
-        raise SystemExit(f"entry.png is {byte_count} bytes, over the 1 MiB limit")
-    with open(path, "rb") as handle:
-        opening_bytes = handle.read(33)
-    pic_width, pic_height = _image_dimensions(opening_bytes)
-    if pic_width > MAX_SIDE_PIXELS or pic_height > MAX_SIDE_PIXELS:
-        raise SystemExit(
-            f"entry.png is {pic_width}x{pic_height}, over 1024x1024"
-        )
+def _assert_acceptable(target: Path) -> None:
+    """Refuse to report success if the finished file breaks a rule."""
+    size = target.stat().st_size
+    if size > BYTE_CEILING:
+        raise ValueError(f"entry.png is {size} bytes, over the 1 MiB limit")
+    with target.open("rb") as handle:
+        prefix = handle.read(24)
+    width, height = _measure(prefix)
+    if width > EDGE_CEILING or height > EDGE_CEILING:
+        raise ValueError(f"entry.png is {width}x{height}, over 1024x1024")
 
 
-def _publish_poster() -> str:
-    """Copy the bundled poster to the output directory and return its path."""
-    origin = os.path.join(DEFAULT_SOURCE_DIR, POSTER_NAME)
-    os.makedirs(DEFAULT_DEST_DIR, exist_ok=True)
-    destination = os.path.join(DEFAULT_DEST_DIR, POSTER_NAME)
-    shutil.copyfile(origin, destination)
-    return destination
+def _duplicate_poster() -> Path:
+    """Place a copy of the bundled poster in the output directory."""
+    source_root = _directory_from_env("MAKEFUN_BOT_DIR", "/bot")
+    output_root = _directory_from_env("MAKEFUN_OUTPUT_DIR", "/output")
+    origin = source_root / ENTRY_FILENAME
+    output_root.mkdir(parents=True, exist_ok=True)
+    target = output_root / ENTRY_FILENAME
+    shutil.copyfile(origin, target)
+    return target
 
 
-def run() -> int:
-    """Copy the poster, validate the result, and report what was written."""
-    finished = _publish_poster()
-    _check_limits(finished)
-    written_bytes = os.path.getsize(finished)
-    print(f"Wrote {finished} ({written_bytes} bytes)")
+def main() -> int:
+    """Copy the poster, check the copy, and announce what was written."""
+    try:
+        target = _duplicate_poster()
+        _assert_acceptable(target)
+    except (OSError, ValueError) as problem:
+        print(f"error: {problem}", file=sys.stderr)
+        return 1
+    print(f"Wrote {target} ({target.stat().st_size} bytes)")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(run())
+    sys.exit(main())
